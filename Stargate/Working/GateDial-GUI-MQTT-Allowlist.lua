@@ -858,6 +858,18 @@ local function dialCrystalInterface(address)
             if waited >= maxWait then
                 log("ERROR: symbol " .. symbol .. " never encoded (" ..
                     tostring(encodedCount()) .. "/" .. i .. ")", colors.red)
+                
+                -- Say what the gate itself thinks, so the cause is visible.
+                if hasMethod(interface, "getRecentFeedback") then
+                    local okF, code, msg = pcall(interface.getRecentFeedback)
+                    if okF then
+                        log("Gate feedback: " .. tostring(code) .. " " .. tostring(msg or ""), colors.orange)
+                    end
+                end
+                if hasMethod(interface, "isStargateConnected") then
+                    log("Connected: " .. tostring(interface.isStargateConnected()), colors.orange)
+                end
+                
                 abortDial()
                 return false
             end
