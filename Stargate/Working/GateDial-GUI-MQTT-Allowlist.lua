@@ -10,7 +10,7 @@
 -- CONFIGURATION
 -- ============================================
 -- The one place to point this computer at the API: host or IP and port, no http://
-local API_HOST = "127.0.0.1:5006"
+local API_HOST = "192.168.1.51:9100" -- Gallium + McMS/STARGATE
 
 local CONFIG = {
     STARGATE_NAME = "Earth",  -- Name of this Stargate. Its address is kept by the API, set it on /admin
@@ -432,11 +432,9 @@ local function detectGateType()
     elseif hasMethod(interface, "getVariant") then
         state.gateType = interface.getVariant() or "Unknown"
     else
-        if state.interfaceType == "basic_interface" then
-            state.gateType = "Milky Way"
-        else
-            state.gateType = "Universe/Pegasus"
-        end
+        -- Do not guess the gate from the interface tier. A basic interface
+        -- can sit on any gate type, so report it honestly.
+        state.gateType = "Unknown"
     end
     
     log("Gate Type: " .. state.gateType, colors.cyan)
@@ -597,7 +595,18 @@ local function updateGateStatus()
     local isWormholeOpen = hasMethod(interface, "isWormholeOpen") and interface.isWormholeOpen()
     
     if isConnected then
-        state.status = "CONNECTED"
+        -- Per the SGJourney docs, a connection is incoming when the gate is
+        -- connected but did NOT dial out. (isStargateDialingOut is false for
+        -- incoming connections.) An open wormhole with no connection is never
+        -- a real incoming wormhole, see the stale flag handling below.
+        state.incoming = not isDialing
+        state.staleLogged = false
+        
+        if state.incoming then
+            state.status = "INCOMING WORMHOLE"
+        else
+            state.status = "CONNECTED"
+        end
         
         if hasMethod(interface, "getDialedAddress") then
             state.connectedAddress = interface.getDialedAddress()
@@ -607,12 +616,19 @@ local function updateGateStatus()
         
     elseif isDialing then
         state.status = "DIALING..."
-        
-    elseif isWormholeOpen and not isConnected then
-        state.status = "INCOMING WORMHOLE"
-        state.incoming = true
+        state.incoming = false
         
     else
+        -- Not connected and not dialing: the gate is idle. isWormholeOpen()
+        -- can stay true after a connection was torn down uncleanly (e.g. the
+        -- far side unloaded). That is a stale flag, so do not block dialing.
+        if isWormholeOpen and not state.staleLogged then
+            log("Stale wormhole flag ignored (no connection)", colors.yellow)
+            state.staleLogged = true
+        elseif not isWormholeOpen then
+            state.staleLogged = false
+        end
+        
         state.status = "IDLE"
         state.connectedAddress = nil
         state.incoming = false
@@ -713,26 +729,50 @@ local function closeIris()
 end
 
 local function disconnectGate()
-    if state.status == "IDLE" then
-        log("Gate already idle", colors.yellow)
+    -- No early "already idle" exit: disconnectStargate() also resets a gate
+    -- that has chevrons encoded but no connection (a half-finished dial).
+    local ok, result
+    
+    if hasMethod(interface, "disconnectStargate") then
+        ok, result = pcall(interface.disconnectStargate)
+    elseif hasMethod(interface, "disconnect") then
+        ok, result = pcall(interface.disconnect)
+    else
+        log("ERROR: No disconnect method", colors.red)
         return
     end
     
-    if hasMethod(interface, "disconnectStargate") then
-        interface.disconnectStargate()
-        log("DISCONNECTING GATE", colors.orange)
-    elseif hasMethod(interface, "disconnect") then
-        interface.disconnect()
-        log("DISCONNECTING GATE", colors.orange)
+    if not ok then
+        log("ERROR disconnecting: " .. tostring(result), colors.red)
+    elseif result == false then
+        log("Nothing to disconnect (gate reset)", colors.yellow)
     else
-        log("ERROR: No disconnect method", colors.red)
+        log("DISCONNECTING GATE", colors.orange)
     end
     
     for i = 1, 9 do
         state.chevrons[i] = false
     end
     
-    reportStatusToAPI()  -- NEW!
+    reportStatusToAPI()
+end
+
+-- A failed dial can leave symbols encoded on the gate. Reset it so the next
+-- dial starts clean instead of tripping over a half-dialled gate.
+-- keepGate = true leaves the gate alone (used when an incoming wormhole
+-- interrupts the dial, so we never close somebody else's connection).
+local function abortDial(keepGate)
+    state.dialing = false
+    
+    if not keepGate and hasMethod(interface, "disconnectStargate") then
+        pcall(interface.disconnectStargate)
+    end
+    
+    for i = 1, 9 do
+        state.chevrons[i] = false
+    end
+    
+    reportStatusToAPI()
 end
 
 -- ============================================
@@ -777,7 +817,7 @@ local function dialCrystalInterface(address)
         
         if not success then
             log("ERROR engaging symbol: " .. tostring(err), colors.red)
-            state.dialing = false
+            abortDial()
             return false
         end
         
@@ -786,7 +826,7 @@ local function dialCrystalInterface(address)
         
         if state.incoming then
             log("INCOMING - ABORT", colors.red)
-            state.dialing = false
+            abortDial(true)
             return false
         end
     end
@@ -812,16 +852,19 @@ local function dialBasicInterface(address)
         return false
     end
     
-    if not hasMethod(interface, "openChevron") then
-        log("ERROR: Missing openChevron()", colors.red)
-        state.dialing = false
-        return false
-    end
-    
+    -- encodeChevron is the one thing every ring dialled gate must have.
+    -- openChevron/closeChevron are Milky Way chevron mechanics: a Universe
+    -- gate rotates and encodes but has no chevron to open, so those two are
+    -- optional and used only when the interface exposes them.
     if not hasMethod(interface, "encodeChevron") then
         log("ERROR: Missing encodeChevron()", colors.red)
         state.dialing = false
         return false
+    end
+    
+    local canOpenChevron = hasMethod(interface, "openChevron")
+    if not canOpenChevron then
+        log("No openChevron(): rotate + encode only", colors.gray)
     end
     
     -- Determine available rotation methods
@@ -845,13 +888,29 @@ local function dialBasicInterface(address)
         log("=== CHEVRON " .. i .. " ===", colors.yellow)
         log("Target symbol: " .. targetSymbol, colors.lightBlue)
         
-        -- Start rotation to target symbol
-        if direction == "clockwise" and hasRotateClockwise then
-            log("Rotating CLOCKWISE to " .. targetSymbol, colors.gray)
-            interface.rotateClockwise(targetSymbol)
-        elseif hasRotateAntiClockwise then
-            log("Rotating ANTICLOCKWISE to " .. targetSymbol, colors.gray)
-            interface.rotateAntiClockwise(targetSymbol)
+        -- Start rotation to target symbol. If the preferred direction is not
+        -- available, use the other one instead of silently not rotating.
+        local useClockwise
+        if direction == "clockwise" then
+            useClockwise = hasRotateClockwise
+        else
+            useClockwise = not hasRotateAntiClockwise
+        end
+        
+        local okRot, errRot = pcall(function()
+            if useClockwise then
+                log("Rotating CLOCKWISE to " .. targetSymbol, colors.gray)
+                interface.rotateClockwise(targetSymbol)
+            else
+                log("Rotating ANTICLOCKWISE to " .. targetSymbol, colors.gray)
+                interface.rotateAntiClockwise(targetSymbol)
+            end
+        end)
+        
+        if not okRot then
+            log("ERROR rotating: " .. tostring(errRot), colors.red)
+            abortDial()
+            return false
         end
         
         -- Wait for rotation to complete
@@ -865,46 +924,51 @@ local function dialBasicInterface(address)
             
             if state.incoming then
                 log("INCOMING - ABORT", colors.red)
-                state.dialing = false
+                abortDial(true)
                 return false
             end
         end
         
         if waitTime >= maxWait then
             log("ERROR: Rotation timeout!", colors.red)
-            state.dialing = false
+            abortDial()
             return false
         end
         
         -- Verify we're at the correct symbol
         if interface.isCurrentSymbol(targetSymbol) then
             log("Reached symbol " .. targetSymbol, colors.lime)
-            log("Opening chevron " .. i .. "...", colors.cyan)
-            
-            -- STEP 1: Open chevron
-            local ok1, err1 = pcall(function()
-                interface.openChevron()
-            end)
-            
-            if not ok1 then
-                log("ERROR opening chevron: " .. tostring(err1), colors.red)
-                state.dialing = false
-                return false
+            -- STEP 1: Open chevron (Milky Way only, skipped when unsupported)
+            if canOpenChevron then
+                log("Opening chevron " .. i .. "...", colors.cyan)
+                local ok1, err1 = pcall(function()
+                    interface.openChevron()
+                end)
+                
+                if not ok1 then
+                    log("ERROR opening chevron: " .. tostring(err1), colors.red)
+                    abortDial()
+                    return false
+                end
+                
+                sleep(1)  -- Wait for chevron to fully open
             end
-            
-            sleep(1)  -- Wait for chevron to fully open
             
             log("Encoding chevron " .. i .. "...", colors.cyan)
             
             -- STEP 2: Encode/lock the chevron
-            local ok2, err2 = pcall(function()
-                interface.encodeChevron()
+            local ok2, fb2 = pcall(function()
+                return interface.encodeChevron()
             end)
             
             if not ok2 then
-                log("ERROR encoding chevron: " .. tostring(err2), colors.red)
-                state.dialing = false
+                log("ERROR encoding chevron: " .. tostring(fb2), colors.red)
+                abortDial()
                 return false
+            end
+            
+            if fb2 ~= nil then
+                log("encodeChevron feedback: " .. tostring(fb2), colors.gray)
             end
             
             sleep(0.2)
@@ -931,7 +995,7 @@ local function dialBasicInterface(address)
             log("Chevron " .. i .. " LOCKED!", colors.green)
         else
             log("ERROR: Not at correct symbol!", colors.red)
-            state.dialing = false
+            abortDial()
             return false
         end
         
@@ -999,11 +1063,14 @@ local function dialAddress(address)
     log("Starting dial sequence (" .. #address .. " chevrons)...", colors.yellow)
     state.chevronTotal = #address
     
+    -- Pick the routine by what the interface can do, not by its name:
+    -- engageSymbol (crystal tiers) encodes directly like a DHD, anything else
+    -- has to rotate the ring and encode.
     local success = false
-    if state.interfaceType == "basic_interface" then
-        success = dialBasicInterface(address)
-    else
+    if hasMethod(interface, "engageSymbol") or hasMethod(interface, "engage") then
         success = dialCrystalInterface(address)
+    else
+        success = dialBasicInterface(address)
     end
     
     return success
