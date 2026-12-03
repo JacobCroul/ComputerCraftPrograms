@@ -807,22 +807,64 @@ local function dialCrystalInterface(address)
         
         log("Chevron " .. i .. " -> Symbol " .. symbol, colors.lightBlue)
         
-        local success, err = pcall(function()
+        local success, fb, fbMsg = pcall(function()
             if dialMethod == "engageSymbol" then
-                interface.engageSymbol(symbol)
+                return interface.engageSymbol(symbol)
             elseif dialMethod == "engage" then
-                interface.engage(symbol)
+                return interface.engage(symbol)
             end
         end)
         
         if not success then
-            log("ERROR engaging symbol: " .. tostring(err), colors.red)
+            log("ERROR engaging symbol: " .. tostring(fb), colors.red)
             abortDial()
             return false
         end
         
+        -- engageSymbol only STARTS the encode. A rotating gate (Universe,
+        -- Pegasus) still has to spin its ring first, so the next call can
+        -- arrive while the gate is busy and be silently dropped. Log the
+        -- feedback and wait until the gate reports this symbol as encoded.
+        if fb ~= nil then
+            log("engageSymbol(" .. symbol .. ") feedback: " .. tostring(fb) ..
+                (fbMsg and (" " .. tostring(fbMsg)) or ""), colors.gray)
+        end
+        
+        local function encodedCount()
+            if hasMethod(interface, "getDialedAddress") then
+                local okA, a = pcall(interface.getDialedAddress)
+                if okA and type(a) == "table" then return #a end
+            end
+            if hasMethod(interface, "getChevronsEngaged") then
+                local okN, n = pcall(interface.getChevronsEngaged)
+                if okN and type(n) == "number" then return n end
+            end
+            return nil
+        end
+        
+        if encodedCount() == nil then
+            os.sleep(1.5)  -- no way to confirm, fall back to the old fixed delay
+        else
+            local waited, maxWait = 0, 25
+            local isLast = (i == #address)
+            while waited < maxWait do
+                if encodedCount() >= i then break end
+                if isLast and hasMethod(interface, "isStargateConnected") and interface.isStargateConnected() then break end
+                if state.incoming then break end
+                os.sleep(0.25)
+                waited = waited + 0.25
+            end
+            
+            if waited >= maxWait then
+                log("ERROR: symbol " .. symbol .. " never encoded (" ..
+                    tostring(encodedCount()) .. "/" .. i .. ")", colors.red)
+                abortDial()
+                return false
+            end
+        end
+        
         state.chevrons[i] = true
-        os.sleep(1.5)
+        os.sleep(0.3)
         
         if state.incoming then
             log("INCOMING - ABORT", colors.red)
