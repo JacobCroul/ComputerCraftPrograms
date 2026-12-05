@@ -6,9 +6,11 @@
 ==========================================
 ]]
 
--- To do:
--- use the stargate_deconstructing_entity event to set/reset a auto-disconnect timer (30s), so if no more entities arrive the gate is reset.
---      This prevents a gate from being left open too long
+-- Auto-disconnect: the countdown starts when our outgoing wormhole forms
+-- (stargate_outgoing_wormhole) and restarts on every entity that uses it
+-- (stargate_deconstructing_entity on entry, stargate_reconstructing_entity on exit).
+-- If nobody else comes through for AUTO_DISCONNECT_SECONDS the gate is closed. 0 turns it off.
+-- This keeps a gate from sitting open until the mod's max_wormhole_open_time runs out.
 
 -- ============================================
 -- CONFIGURATION
@@ -25,6 +27,7 @@ local CONFIG = {
     PERMISSIONS_CACHE = "permissions.cache",  -- Last rules received, survives reboots
     PERMISSIONS_REFRESH = 60,  -- Seconds between HTTP refreshes (the websocket push is the main path)
     API_ENABLED = true,
+    AUTO_DISCONNECT_SECONDS = 30,  -- Close the gate this long after the last entity used the wormhole (0 = off)
     DEBUG_MODE = true
 }
 
@@ -1630,6 +1633,52 @@ end
 -- MAIN ENTRY POINT
 -- ============================================
 
+-- ============================================
+-- AUTO-DISCONNECT (idle wormhole timer)
+-- ============================================
+
+local function autoDisconnectLoop()
+    local timerId = nil
+    
+    local function stopTimer()
+        if timerId then
+            os.cancelTimer(timerId)
+            timerId = nil
+        end
+    end
+    
+    while true do
+        local event = {os.pullEvent()}
+        local name = event[1]
+        
+        if CONFIG.AUTO_DISCONNECT_SECONDS > 0
+            and (name == "stargate_outgoing_wormhole"
+                or name == "stargate_deconstructing_entity"
+                or name == "stargate_reconstructing_entity") then
+            -- Countdown starts when our outgoing wormhole forms, and restarts
+            -- every time somebody goes through (either direction)
+            stopTimer()
+            timerId = os.startTimer(CONFIG.AUTO_DISCONNECT_SECONDS)
+            
+        elseif name == "timer" and timerId and event[2] == timerId then
+            timerId = nil
+            
+            -- With end_connection_from_both_ends = false only the dialing gate
+            -- can close the wormhole, so an incoming one is left to the other side.
+            if state.incoming then
+                log("Auto-disconnect skipped (incoming)", colors.gray)
+            elseif state.status == "CONNECTED" then
+                log("Idle " .. CONFIG.AUTO_DISCONNECT_SECONDS .. "s: auto-disconnect", colors.orange)
+                disconnectGate()
+            end
+            
+        elseif name == "stargate_disconnected" or name == "stargate_reset" then
+            -- Connection is already gone, nothing left to time out
+            stopTimer()
+        end
+    end
+end
+
 local function main()
     print("===================================")
     print("  STARGATE DIALING COMPUTER v6.0 (Allowlist Edition)")
@@ -1651,7 +1700,8 @@ local function main()
     parallel.waitForAny(
         statusUpdateLoop,
         inputLoop,
-        wsLoop
+        wsLoop,
+        autoDisconnectLoop
     )
 end
 
