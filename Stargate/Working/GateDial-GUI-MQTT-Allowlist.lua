@@ -6,6 +6,10 @@
 ==========================================
 ]]
 
+-- To do:
+-- use the stargate_reconstructing_entity event to set/reset a auto-disconnect timer (30s), so if no more entities arrive the gate is reset.
+--      This prevents a gate from being left open too long
+
 -- ============================================
 -- CONFIGURATION
 -- ============================================
