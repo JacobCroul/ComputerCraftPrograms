@@ -809,7 +809,12 @@ local function dialCrystalInterface(address)
         
         local success, fb, fbMsg = pcall(function()
             if dialMethod == "engageSymbol" then
-                return interface.engageSymbol(symbol)
+                -- engageDirectly=false (let rotating gates spin like a DHD),
+                -- canEngageStargate=false: encoding the point of origin must NOT
+                -- auto-connect. On the End's Universe gate that auto-connect did
+                -- not fire (observed: the gate encoded the PoO, then reset),
+                -- while an explicit engageStargate() afterwards worked.
+                return interface.engageSymbol(symbol, false, false)
             elseif dialMethod == "engage" then
                 return interface.engage(symbol)
             end
@@ -847,12 +852,36 @@ local function dialCrystalInterface(address)
         else
             local waited, maxWait = 0, 25
             local isLast = (i == #address)
+            local lastFbCode = nil
             while waited < maxWait do
-                if encodedCount() >= i then break end
+                local n = encodedCount() or 0
+                if n >= i then break end
                 if isLast and hasMethod(interface, "isStargateConnected") and interface.isStargateConnected() then break end
                 if state.incoming then break end
+                
+                -- Log every change of the gate's feedback while waiting, so the
+                -- real failure code is captured the moment it happens instead of
+                -- being overwritten by the reset that follows.
+                if hasMethod(interface, "getRecentFeedback") then
+                    local okF, code, msg = pcall(interface.getRecentFeedback)
+                    if okF and code ~= lastFbCode then
+                        lastFbCode = code
+                        log("Gate feedback: " .. tostring(code) .. " " .. tostring(msg or ""), colors.orange)
+                    end
+                end
+                
+                -- Gate dropped everything after the final symbol: the
+                -- connection was refused and the gate reset. Stop waiting.
+                if isLast and waited >= 3 and n == 0 then
+                    break
+                end
+                
                 os.sleep(0.25)
                 waited = waited + 0.25
+            end
+            
+            if isLast and (encodedCount() or 0) < i and not (hasMethod(interface, "isStargateConnected") and interface.isStargateConnected()) then
+                waited = maxWait  -- falls into the error branch below
             end
             
             if waited >= maxWait then
@@ -877,6 +906,39 @@ local function dialCrystalInterface(address)
         
         state.chevrons[i] = true
         os.sleep(0.3)
+        
+        -- Last symbol (the point of origin) is encoded: now explicitly
+        -- confirm the address and open the connection.
+        if i == #address and dialMethod == "engageSymbol" and hasMethod(interface, "engageStargate") then
+            log("Engaging Stargate...", colors.cyan)
+            local okE, codeE, msgE = pcall(interface.engageStargate)
+            
+            if not okE then
+                log("ERROR engaging Stargate: " .. tostring(codeE), colors.red)
+                abortDial()
+                return false
+            end
+            
+            log("engageStargate feedback: " .. tostring(codeE) ..
+                (msgE and (" " .. tostring(msgE)) or ""), colors.gray)
+            
+            -- Feedback codes: positive = success (3 = interstellar
+            -- connection established), negative = error (-5 invalid
+            -- address, -6 not enough power, -8 target obstructed ...).
+            if type(codeE) == "number" and codeE < 0 then
+                log("ERROR: connection refused (" .. tostring(codeE) .. ")", colors.red)
+                abortDial()
+                return false
+            end
+            
+            -- Give the connection a moment to register before we finish.
+            local waitedC = 0
+            while waitedC < 5 and hasMethod(interface, "isStargateConnected")
+                and not interface.isStargateConnected() do
+                os.sleep(0.25)
+                waitedC = waitedC + 0.25
+            end
+        end
         
         if state.incoming then
             log("INCOMING - ABORT", colors.red)
